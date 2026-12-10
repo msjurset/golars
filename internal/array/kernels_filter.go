@@ -2,6 +2,8 @@ package array
 
 import (
 	"math/bits"
+	"runtime"
+	"sync"
 
 	"github.com/msjurset/golars/internal/bitmap"
 )
@@ -29,6 +31,82 @@ func FilterTyped[T any](arr *TypedArray[T], mask *bitmap.Bitmap) *TypedArray[T] 
 	values := arr.Values()
 	words := mask.Words()
 	arrLen := arr.Len()
+
+	// Parallel fast path for large non-null arrays.
+	nWorkers := runtime.GOMAXPROCS(0)
+	if !hasNulls && arrLen >= 32768 && len(words) >= nWorkers*4 && nWorkers > 1 {
+		nWords := len(words)
+		wChunk := (nWords + nWorkers - 1) / nWorkers
+		chunkOut := make([]int, nWorkers+1)
+		// Compute exact output offset per word-chunk via fast PopCount.
+		off := 0
+		for w := 0; w < nWorkers; w++ {
+			chunkOut[w] = off
+			sW := w * wChunk
+			eW := sW + wChunk
+			if eW > nWords {
+				eW = nWords
+			}
+			for wi := sW; wi < eW; wi++ {
+				word := words[wi]
+				if word == 0 {
+					continue
+				}
+				base := wi * 64
+				rem := arrLen - base
+				if rem < 64 {
+					word &= (uint64(1) << uint(rem)) - 1
+				}
+				off += bits.OnesCount64(word)
+			}
+		}
+		chunkOut[nWorkers] = off
+
+		var wg sync.WaitGroup
+		for w := 0; w < nWorkers; w++ {
+			sW := w * wChunk
+			eW := sW + wChunk
+			if eW > nWords {
+				eW = nWords
+			}
+			if sW >= eW || chunkOut[w] == chunkOut[w+1] {
+				continue
+			}
+			wg.Add(1)
+			go func(startW, endW, outPos int) {
+				defer wg.Done()
+				j := outPos
+				for wi := startW; wi < endW; wi++ {
+					word := words[wi]
+					if word == 0 {
+						continue
+					}
+					base := wi * 64
+					rem := arrLen - base
+					if rem > 64 {
+						rem = 64
+					}
+					if word == ^uint64(0) || (rem < 64 && word == (uint64(1)<<uint(rem))-1) {
+						copy(data[j:j+rem], values[base:base+rem])
+						j += rem
+						continue
+					}
+					if rem < 64 {
+						word &= (uint64(1) << uint(rem)) - 1
+					}
+					for word != 0 {
+						tz := bits.TrailingZeros64(word)
+						data[j] = values[base+tz]
+						j++
+						word &= word - 1
+					}
+				}
+			}(sW, eW, chunkOut[w])
+		}
+		wg.Wait()
+		return NewTypedArray(data, arr.DataType(), nil)
+	}
+
 	j := 0
 
 	for wi, w := range words {
@@ -198,9 +276,137 @@ func FilterString(arr *StringArray, mask *bitmap.Bitmap) *StringArray {
 	}
 
 	// First pass: calculate total bytes needed.
-	totalBytes := 0
 	words := mask.Words()
 	arrLen := arr.Len()
+
+	// Parallel fast path for large non-null string arrays.
+	nWorkers := runtime.GOMAXPROCS(0)
+	if !hasNulls && arrLen >= 32768 && len(words) >= nWorkers*4 && nWorkers > 1 {
+		nWords := len(words)
+		wChunk := (nWords + nWorkers - 1) / nWorkers
+		chunkRows := make([]int, nWorkers)
+		chunkBytes := make([]int, nWorkers)
+
+		var wg sync.WaitGroup
+		for w := 0; w < nWorkers; w++ {
+			sW := w * wChunk
+			eW := sW + wChunk
+			if eW > nWords {
+				eW = nWords
+			}
+			if sW >= eW {
+				break
+			}
+			wg.Add(1)
+			go func(wid, startW, endW int) {
+				defer wg.Done()
+				rows := 0
+				nBytes := 0
+				for wi := startW; wi < endW; wi++ {
+					word := words[wi]
+					if word == 0 {
+						continue
+					}
+					base := wi * 64
+					rem := arrLen - base
+					if rem > 64 {
+						rem = 64
+					}
+					if word == ^uint64(0) || (rem < 64 && word == (uint64(1)<<uint(rem))-1) {
+						rows += rem
+						nBytes += int(srcOffsets[base+rem] - srcOffsets[base])
+						continue
+					}
+					if rem < 64 {
+						word &= (uint64(1) << uint(rem)) - 1
+					}
+					for word != 0 {
+						tz := bits.TrailingZeros64(word)
+						i := base + tz
+						rows++
+						nBytes += int(srcOffsets[i+1] - srcOffsets[i])
+						word &= word - 1
+					}
+				}
+				chunkRows[wid] = rows
+				chunkBytes[wid] = nBytes
+			}(w, sW, eW)
+		}
+		wg.Wait()
+
+		rowOffs := make([]int, nWorkers)
+		byteOffs := make([]int32, nWorkers)
+		totalRows := 0
+		totalBytes := int32(0)
+		for w := 0; w < nWorkers; w++ {
+			rowOffs[w] = totalRows
+			byteOffs[w] = totalBytes
+			totalRows += chunkRows[w]
+			totalBytes += int32(chunkBytes[w])
+		}
+
+		data := make([]byte, totalBytes)
+		offsets := make([]int32, totalRows+1)
+		offsets[0] = 0
+
+		for w := 0; w < nWorkers; w++ {
+			if chunkRows[w] == 0 {
+				continue
+			}
+			sW := w * wChunk
+			eW := sW + wChunk
+			if eW > nWords {
+				eW = nWords
+			}
+			wg.Add(1)
+			go func(startW, endW, rOff int, bOff int32) {
+				defer wg.Done()
+				j := rOff
+				pos := bOff
+				for wi := startW; wi < endW; wi++ {
+					word := words[wi]
+					if word == 0 {
+						continue
+					}
+					base := wi * 64
+					rem := arrLen - base
+					if rem > 64 {
+						rem = 64
+					}
+					if word == ^uint64(0) || (rem < 64 && word == (uint64(1)<<uint(rem))-1) {
+						bStart := srcOffsets[base]
+						bEnd := srcOffsets[base+rem]
+						copy(data[pos:], srcData[bStart:bEnd])
+						delta := pos - bStart
+						for k := 0; k < rem; k++ {
+							offsets[j+k+1] = srcOffsets[base+k+1] + delta
+						}
+						pos += bEnd - bStart
+						j += rem
+						continue
+					}
+					if rem < 64 {
+						word &= (uint64(1) << uint(rem)) - 1
+					}
+					for word != 0 {
+						tz := bits.TrailingZeros64(word)
+						i := base + tz
+						s := srcOffsets[i]
+						e := srcOffsets[i+1]
+						copy(data[pos:], srcData[s:e])
+						pos += e - s
+						offsets[j+1] = pos
+						j++
+						word &= word - 1
+					}
+				}
+			}(sW, eW, rowOffs[w], byteOffs[w])
+		}
+		wg.Wait()
+		return NewStringArrayFromBytes(data, offsets, nil)
+	}
+
+	totalBytes := 0
 
 	for wi, w := range words {
 		if w == 0 {

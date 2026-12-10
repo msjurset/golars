@@ -3,6 +3,8 @@ package series
 import (
 	"math"
 
+	"github.com/msjurset/golars/internal/array"
+	"github.com/msjurset/golars/internal/bitmap"
 	"github.com/msjurset/golars/internal/dtype"
 	"github.com/msjurset/golars/internal/pool"
 )
@@ -53,17 +55,28 @@ func (s *Series) rollingAgg(window int, op rollOp) *Series {
 		return NewFloat64(s.name, make([]float64, length))
 	}
 
+	hasNulls := s.HasNulls()
+
+	// Zero-copy fast path for non-null Float64 rolling sum/mean.
+	if !hasNulls && (op == rollSum || op == rollMean) && s.dtype == dtype.Float64 {
+		ta := s.arr.(*array.TypedArray[float64])
+		values := ta.Values()
+		return rollingSumMeanNoNulls(s.name, values, window, op == rollMean)
+	}
+
 	values := s.toFloat64Values()
 	if values == nil {
 		return nil
+	}
+
+	if !hasNulls && (op == rollSum || op == rollMean) {
+		return rollingSumMeanNoNulls(s.name, values, window, op == rollMean)
 	}
 
 	data := make([]float64, length)
 	valid := make([]bool, length)
 
 	// Build prefix null count for O(1) null-in-window queries.
-	// nullPfx[i] = number of null values in values[0..i-1].
-	hasNulls := s.HasNulls()
 	var nullPfx []int
 	if hasNulls {
 		nullPfx = make([]int, length+1)
@@ -75,7 +88,6 @@ func (s *Series) rollingAgg(window int, op rollOp) *Series {
 		}
 	}
 
-	// windowHasNull returns true if values[start..end] (inclusive) contains a null.
 	windowHasNull := func(start, end int) bool {
 		if !hasNulls {
 			return false
@@ -93,6 +105,59 @@ func (s *Series) rollingAgg(window int, op rollOp) *Series {
 	}
 
 	return NewFloat64WithValidity(s.name, data, valid)
+}
+
+// rollingSumMeanNoNulls computes rolling sum or mean on a non-null float64 slice
+// using parallel per-chunk sliding windows with zero prefix-sum allocation and
+// direct bitmap construction.
+func rollingSumMeanNoNulls(name string, values []float64, window int, isMean bool) *Series {
+	length := len(values)
+	data := make([]float64, length)
+
+	var validity *bitmap.Bitmap
+	if window > 1 {
+		validity = bitmap.New(length)
+		clearEnd := window - 1
+		if clearEnd > length {
+			clearEnd = length
+		}
+		for i := 0; i < clearEnd; i++ {
+			validity.Clear(i)
+		}
+	}
+
+	count := length - window + 1
+	if count <= 0 {
+		return New(name, array.NewFloat64Array(data, validity))
+	}
+
+	invW := 1.0 / float64(window)
+
+	pool.ParallelDo(count, 4096, func(start, end int) {
+		// Compute initial window sum for output position start + window - 1.
+		var sum float64
+		for k := start; k < start+window; k++ {
+			sum += values[k]
+		}
+		outIdx := start + window - 1
+		if isMean {
+			data[outIdx] = sum * invW
+			for idx := start + 1; idx < end; idx++ {
+				i := idx + window - 1
+				sum += values[i] - values[idx-1]
+				data[i] = sum * invW
+			}
+		} else {
+			data[outIdx] = sum
+			for idx := start + 1; idx < end; idx++ {
+				i := idx + window - 1
+				sum += values[i] - values[idx-1]
+				data[i] = sum
+			}
+		}
+	})
+
+	return New(name, array.NewFloat64Array(data, validity))
 }
 
 // rollingSumMeanStd uses prefix sums for O(1) per-position computation and
@@ -159,8 +224,6 @@ func (s *Series) rollingMinMax(window int, isMin bool, values, data []float64, v
 		return
 	}
 
-	// Deque stores indices. For min, front is the index of the current minimum;
-	// for max, front is the index of the current maximum.
 	deque := make([]int, 0, window)
 
 	less := func(a, b float64) bool { return a < b }
@@ -169,18 +232,15 @@ func (s *Series) rollingMinMax(window int, isMin bool, values, data []float64, v
 	}
 
 	for i := 0; i < length; i++ {
-		// Remove elements from back that are worse than current.
 		for len(deque) > 0 && less(values[i], values[deque[len(deque)-1]]) {
 			deque = deque[:len(deque)-1]
 		}
 		deque = append(deque, i)
 
-		// Remove front if it's outside the window.
 		if deque[0] <= i-window {
 			deque = deque[1:]
 		}
 
-		// Output from position window-1 onward.
 		if i >= window-1 {
 			lo := i - window + 1
 			if windowHasNull(lo, i) {
@@ -194,25 +254,40 @@ func (s *Series) rollingMinMax(window int, isMin bool, values, data []float64, v
 
 func (s *Series) toFloat64Values() []float64 {
 	length := s.Len()
-	values := make([]float64, length)
 
 	switch s.dtype {
-	case dtype.Int64:
+	case dtype.Float64:
+		ta := s.arr.(*array.TypedArray[float64])
+		if !s.HasNulls() {
+			return ta.Values()
+		}
+		values := make([]float64, length)
+		src := ta.Values()
+		bm := ta.Validity()
 		for i := 0; i < length; i++ {
-			if s.IsValid(i) {
-				v, _ := s.GetInt64(i)
+			if bm.IsSet(i) {
+				values[i] = src[i]
+			}
+		}
+		return values
+	case dtype.Int64:
+		ta := s.arr.(*array.TypedArray[int64])
+		src := ta.Values()
+		bm := ta.Validity()
+		values := make([]float64, length)
+		if bm == nil {
+			for i, v := range src {
 				values[i] = float64(v)
 			}
-		}
-	case dtype.Float64:
-		for i := 0; i < length; i++ {
-			if s.IsValid(i) {
-				values[i], _ = s.GetFloat64(i)
+		} else {
+			for i, v := range src {
+				if bm.IsSet(i) {
+					values[i] = float64(v)
+				}
 			}
 		}
+		return values
 	default:
 		return nil
 	}
-
-	return values
 }

@@ -3,9 +3,45 @@ package dataframe
 import (
 	"fmt"
 
+	"github.com/msjurset/golars/internal/array"
+	"github.com/msjurset/golars/internal/bitmap"
 	"github.com/msjurset/golars/internal/dtype"
 	"github.com/msjurset/golars/internal/series"
 )
+
+// assignPivotIDs maps each row of s to a dense 0-based group ID in
+// first-occurrence order, returning (rowIDs, firstRows, nUnique).
+func assignPivotIDs(s *series.Series) ([]int32, []int, int) {
+	n := s.Len()
+	if !s.HasNulls() {
+		switch s.DataType() {
+		case dtype.String:
+			if sa, ok := s.Array().(*array.StringArray); ok {
+				return groupBySingleStringFast(sa, n)
+			}
+		case dtype.Int64, dtype.DateTime, dtype.Time, dtype.Duration:
+			if ta, ok := s.Array().(*array.TypedArray[int64]); ok {
+				return groupBySingleInt64Fast(ta, n)
+			}
+		}
+	}
+	hashers := []colHasher{newColHasher(s)}
+	ht := newGroupHashTable(32)
+	ids := make([]int32, n)
+	for i := 0; i < n; i++ {
+		h := hashRowFast(hashers, i)
+		ids[i] = ht.probe(hashers, i, h)
+	}
+	nGroups := int(ht.nGroups)
+	firstRows := make([]int, nGroups)
+	for i := range ht.slots {
+		sl := &ht.slots[i]
+		if sl.firstRow != htEmpty {
+			firstRows[sl.gid] = int(sl.firstRow)
+		}
+	}
+	return ids, firstRows, nGroups
+}
 
 // Pivot reshapes the DataFrame from long to wide format. The indexCol becomes
 // the row labels (first column), columnsCol values become new column names, and
@@ -25,57 +61,95 @@ func (df *DataFrame) Pivot(indexCol, columnsCol, valuesCol string) (*DataFrame, 
 		return nil, fmt.Errorf("golars: pivot: column %q not found", valuesCol)
 	}
 
-	// Collect unique index values (preserving order).
-	indexOrder := make([]string, 0)
-	indexSet := make(map[string]int) // value -> position in indexOrder
-	for i := 0; i < df.height; i++ {
-		v := anyToString(getAny(idxSeries, i))
-		if _, exists := indexSet[v]; !exists {
-			indexSet[v] = len(indexOrder)
-			indexOrder = append(indexOrder, v)
-		}
+	rowIDs, firstIdxRows, nRows := assignPivotIDs(idxSeries)
+	colIDs, firstColRows, nPivotCols := assignPivotIDs(colSeries)
+
+	// Extract pivot column names only for the unique columns (nPivotCols, not df.height).
+	colOrder := make([]string, nPivotCols)
+	for ci, r := range firstColRows {
+		colOrder[ci] = anyToString(getAny(colSeries, r))
 	}
 
-	// Collect unique column values (preserving order).
-	colOrder := make([]string, 0)
-	colSet := make(map[string]int)
-	for i := 0; i < df.height; i++ {
-		v := anyToString(getAny(colSeries, i))
-		if _, exists := colSet[v]; !exists {
-			colSet[v] = len(colOrder)
-			colOrder = append(colOrder, v)
-		}
-	}
+	// Build the index column directly via Take (preserves exact dtype & nulls).
+	resultCols := make([]*series.Series, 0, 1+nPivotCols)
+	resultCols = append(resultCols, idxSeries.Take(firstIdxRows))
 
-	nRows := len(indexOrder)
-	nPivotCols := len(colOrder)
 	valDt := valSeries.DataType()
+	switch valDt {
+	case dtype.Float64:
+		ta := valSeries.Array().(*array.TypedArray[float64])
+		src := ta.Values()
+		srcVal := ta.Validity()
+		colData := make([][]float64, nPivotCols)
+		colSet := make([]*bitmap.Bitmap, nPivotCols)
+		for ci := 0; ci < nPivotCols; ci++ {
+			colData[ci] = make([]float64, nRows)
+			colSet[ci] = bitmap.NewEmpty(nRows)
+		}
+		for i := 0; i < df.height; i++ {
+			r := int(rowIDs[i])
+			c := int(colIDs[i])
+			if !colSet[c].IsSet(r) {
+				if srcVal == nil || srcVal.IsSet(i) {
+					colData[c][r] = src[i]
+					colSet[c].Set(r)
+				}
+			}
+		}
+		for ci, colName := range colOrder {
+			if colSet[ci].PopCount() == nRows {
+				resultCols = append(resultCols, series.NewFloat64(colName, colData[ci]))
+			} else {
+				resultCols = append(resultCols, series.New(colName, array.NewFloat64Array(colData[ci], colSet[ci])))
+			}
+		}
+		return New(resultCols...)
 
-	// Build a grid: [indexPos][colPos] -> (value, hasValue)
+	case dtype.Int64:
+		ta := valSeries.Array().(*array.TypedArray[int64])
+		src := ta.Values()
+		srcVal := ta.Validity()
+		colData := make([][]int64, nPivotCols)
+		colSet := make([]*bitmap.Bitmap, nPivotCols)
+		for ci := 0; ci < nPivotCols; ci++ {
+			colData[ci] = make([]int64, nRows)
+			colSet[ci] = bitmap.NewEmpty(nRows)
+		}
+		for i := 0; i < df.height; i++ {
+			r := int(rowIDs[i])
+			c := int(colIDs[i])
+			if !colSet[c].IsSet(r) {
+				if srcVal == nil || srcVal.IsSet(i) {
+					colData[c][r] = src[i]
+					colSet[c].Set(r)
+				}
+			}
+		}
+		for ci, colName := range colOrder {
+			if colSet[ci].PopCount() == nRows {
+				resultCols = append(resultCols, series.NewInt64(colName, colData[ci]))
+			} else {
+				resultCols = append(resultCols, series.New(colName, array.NewInt64Array(colData[ci], colSet[ci])))
+			}
+		}
+		return New(resultCols...)
+	}
+
+	// Fallback for String, Boolean, and other value types.
 	grid := make([][]pivotCell, nRows)
 	for i := range grid {
 		grid[i] = make([]pivotCell, nPivotCols)
 	}
-
 	for i := 0; i < df.height; i++ {
-		idxKey := anyToString(getAny(idxSeries, i))
-		colKey := anyToString(getAny(colSeries, i))
-		r := indexSet[idxKey]
-		c := colSet[colKey]
+		r := int(rowIDs[i])
+		c := int(colIDs[i])
 		if !grid[r][c].set {
 			grid[r][c] = pivotCell{val: getAny(valSeries, i), set: true}
 		}
 	}
-
-	// Build the index column based on the original index column type.
-	resultCols := make([]*series.Series, 0, 1+nPivotCols)
-	resultCols = append(resultCols, buildColumnFromStrings(indexCol, idxSeries.DataType(), indexOrder))
-
-	// Build value columns.
 	for ci, colName := range colOrder {
 		resultCols = append(resultCols, buildPivotValueColumn(colName, valDt, grid, ci, nRows))
 	}
-
 	return New(resultCols...)
 }
 

@@ -200,7 +200,7 @@ func (s *Series) NUnique() int {
 	case dtype.Float64:
 		return countUnique[float64](s)
 	case dtype.String:
-		return countUniqueString(s)
+		return countUniqueStringFast(s)
 	case dtype.Boolean:
 		return countUniqueBool(s)
 	}

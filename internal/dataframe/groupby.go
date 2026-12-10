@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"fmt"
 	"math"
-	"unsafe"
 
 	"github.com/msjurset/golars/internal/array"
 	"github.com/msjurset/golars/internal/bitmap"
@@ -20,33 +19,12 @@ const (
 
 // hashCombine mixes an additional uint64 value into the running hash.
 func hashCombine(hash, value uint64) uint64 {
-	b := (*[8]byte)(unsafe.Pointer(&value))
-	hash ^= uint64(b[0])
-	hash *= fnvPrime64
-	hash ^= uint64(b[1])
-	hash *= fnvPrime64
-	hash ^= uint64(b[2])
-	hash *= fnvPrime64
-	hash ^= uint64(b[3])
-	hash *= fnvPrime64
-	hash ^= uint64(b[4])
-	hash *= fnvPrime64
-	hash ^= uint64(b[5])
-	hash *= fnvPrime64
-	hash ^= uint64(b[6])
-	hash *= fnvPrime64
-	hash ^= uint64(b[7])
-	hash *= fnvPrime64
-	return hash
+	return (hash ^ hashUint64Fast(value)) * fastHashSeed
 }
 
-// hashStringBytes hashes raw bytes into the running hash using FNV-1a.
+// hashStringBytes hashes raw bytes into the running hash.
 func hashStringBytes(hash uint64, data []byte) uint64 {
-	for _, b := range data {
-		hash ^= uint64(b)
-		hash *= fnvPrime64
-	}
-	return hash
+	return (hash ^ hashBytesFast(data)) * fastHashSeed
 }
 
 // colHasher provides type-specific hashing for a single column.
@@ -337,10 +315,16 @@ type GroupByResult struct {
 	df         *DataFrame
 	keys       []string
 	nGroups    int
-	groupIDs   []int32  // per-row group ID (gid 0 = first group encountered)
-	firstRows  []int    // first row index for each group (indexed by gid)
+	groupIDs   []int32 // per-row group ID (gid 0 = first group encountered)
+	firstRows  []int   // first row index for each group (indexed by gid)
 	keyHashers []colHasher
 }
+
+// GroupIDs returns the per-row group IDs assigned by GroupBy.
+func (g *GroupByResult) GroupIDs() []int32 { return g.groupIDs }
+
+// NGroups returns the number of distinct groups found by GroupBy.
+func (g *GroupByResult) NGroups() int { return g.nGroups }
 
 // GroupBy groups the DataFrame by the given column names.
 func (df *DataFrame) GroupBy(keys ...string) (*GroupByResult, error) {
@@ -354,6 +338,36 @@ func (df *DataFrame) GroupBy(keys ...string) (*GroupByResult, error) {
 	for i, k := range keys {
 		c, _ := df.Column(k)
 		hashers[i] = newColHasher(c)
+	}
+
+	// Fast paths for single non-null String or Int64 key columns.
+	if len(keys) == 1 && !hashers[0].series.HasNulls() {
+		switch hashers[0].dt {
+		case dtype.String:
+			if hashers[0].strings != nil {
+				groupIDs, firstRows, nGroups := groupBySingleStringFast(hashers[0].strings, df.height)
+				return &GroupByResult{
+					df:         df,
+					keys:       keys,
+					nGroups:    nGroups,
+					groupIDs:   groupIDs,
+					firstRows:  firstRows,
+					keyHashers: hashers,
+				}, nil
+			}
+		case dtype.Int64, dtype.DateTime, dtype.Time, dtype.Duration:
+			if hashers[0].int64s != nil {
+				groupIDs, firstRows, nGroups := groupBySingleInt64Fast(hashers[0].int64s, df.height)
+				return &GroupByResult{
+					df:         df,
+					keys:       keys,
+					nGroups:    nGroups,
+					groupIDs:   groupIDs,
+					firstRows:  firstRows,
+					keyHashers: hashers,
+				}, nil
+			}
+		}
 	}
 
 	estGroups := df.height / 4
@@ -380,11 +394,11 @@ func (df *DataFrame) GroupBy(keys ...string) (*GroupByResult, error) {
 	}
 
 	return &GroupByResult{
-		df:        df,
-		keys:      keys,
-		nGroups:   nGroups,
-		groupIDs:  groupIDs,
-		firstRows: firstRows,
+		df:         df,
+		keys:       keys,
+		nGroups:    nGroups,
+		groupIDs:   groupIDs,
+		firstRows:  firstRows,
 		keyHashers: hashers,
 	}, nil
 }
@@ -432,7 +446,6 @@ const (
 	AggFirst
 	AggLast
 )
-
 
 func applyGroupAgg(col *series.Series, groupIDs []int32, fn AggFunc, nGroups int) (*series.Series, error) {
 	name := col.Name()
@@ -493,6 +506,10 @@ func applyNumericGroupAgg(col *series.Series, groupIDs []int32, fn AggFunc, n in
 // result slots indexed by groupIDs. This avoids per-group index list
 // traversal and is cache-friendly for small group counts.
 func applyGroupAggTyped[T array.Numeric](col *series.Series, groupIDs []int32, fn AggFunc, n int, name string) (*series.Series, error) {
+	return applyGroupAggTypedParallel[T](col, groupIDs, fn, n, name)
+}
+
+func applyGroupAggTypedSerial[T array.Numeric](col *series.Series, groupIDs []int32, fn AggFunc, n int, name string) (*series.Series, error) {
 	ta := col.Array().(*array.TypedArray[T])
 	vals := ta.Values()
 	validity := ta.Validity()

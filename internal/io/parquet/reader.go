@@ -6,7 +6,9 @@ import (
 	"io"
 	"math"
 	"os"
+	"sync"
 
+	"github.com/msjurset/golars/internal/array"
 	"github.com/msjurset/golars/internal/bitmap"
 	"github.com/msjurset/golars/internal/dataframe"
 	"github.com/msjurset/golars/internal/series"
@@ -80,61 +82,90 @@ func Read(r io.ReadSeeker) (*dataframe.DataFrame, error) {
 		}
 	}
 
-	// Read each column from the first row group.
+	// Read each column chunk from the first row group.
 	rg := md.RowGroups[0]
 	numRows := int(rg.NumRows)
-	cols := make([]*series.Series, len(rg.Columns))
+	nCols := len(rg.Columns)
+	cols := make([]*series.Series, nCols)
+
+	type rawColChunk struct {
+		colName    string
+		ptype      int32
+		codecID    int32
+		isOptional bool
+		chunkData  []byte
+	}
+	rawChunks := make([]rawColChunk, nCols)
 
 	for i, cc := range rg.Columns {
 		colName := ""
 		if len(cc.MetaData.PathInSchema) > 0 {
 			colName = cc.MetaData.PathInSchema[len(cc.MetaData.PathInSchema)-1]
 		}
-
-		// Seek to the column data page offset.
 		if _, err := r.Seek(cc.MetaData.DataPageOffset, io.SeekStart); err != nil {
 			return nil, fmt.Errorf("golars: parquet: seeking to column %q: %w", colName, err)
 		}
-
-		// Read the total data for this column chunk.
-		chunkSize := cc.MetaData.TotalCompressedSize
-		chunkData := make([]byte, chunkSize)
+		chunkData := make([]byte, cc.MetaData.TotalCompressedSize)
 		if _, err := io.ReadFull(r, chunkData); err != nil {
 			return nil, fmt.Errorf("golars: parquet: reading column %q data: %w", colName, err)
 		}
-
-		// Decode page header.
-		ph, headerLen, err := decodePageHeader(chunkData)
-		if err != nil {
-			return nil, fmt.Errorf("golars: parquet: decoding page header for %q: %w", colName, err)
-		}
-
-		pageData := chunkData[headerLen : headerLen+int(ph.CompressedSize)]
-
-		// Decompress page data if needed.
-		codec, err := codecForID(cc.MetaData.Codec)
-		if err != nil {
-			return nil, fmt.Errorf("golars: parquet: column %q: %w", colName, err)
-		}
-		if cc.MetaData.Codec != CodecUncompressed {
-			dst := make([]byte, ph.UncompressedSize)
-			pageData, err = codec.Decompress(dst, pageData)
-			if err != nil {
-				return nil, fmt.Errorf("golars: parquet: decompressing column %q: %w", colName, err)
-			}
-		}
-
-		// Determine whether column is optional.
 		isOptional := true
 		if se, ok := schemaMap[colName]; ok {
 			isOptional = se.HasRepetition && se.RepetitionType == RepOptional
 		}
-
-		col, err := decodeColumnValues(colName, cc.MetaData.Type, pageData, numRows, isOptional)
-		if err != nil {
-			return nil, err
+		rawChunks[i] = rawColChunk{
+			colName:    colName,
+			ptype:      cc.MetaData.Type,
+			codecID:    cc.MetaData.Codec,
+			isOptional: isOptional,
+			chunkData:  chunkData,
 		}
-		cols[i] = col
+	}
+
+	decodeOne := func(rc rawColChunk) (*series.Series, error) {
+		ph, headerLen, err := decodePageHeader(rc.chunkData)
+		if err != nil {
+			return nil, fmt.Errorf("golars: parquet: decoding page header for %q: %w", rc.colName, err)
+		}
+		pageData := rc.chunkData[headerLen : headerLen+int(ph.CompressedSize)]
+		codec, err := codecForID(rc.codecID)
+		if err != nil {
+			return nil, fmt.Errorf("golars: parquet: column %q: %w", rc.colName, err)
+		}
+		if rc.codecID != CodecUncompressed {
+			dst := make([]byte, ph.UncompressedSize)
+			pageData, err = codec.Decompress(dst, pageData)
+			if err != nil {
+				return nil, fmt.Errorf("golars: parquet: decompressing column %q: %w", rc.colName, err)
+			}
+		}
+		return decodeColumnValues(rc.colName, rc.ptype, pageData, numRows, rc.isOptional)
+	}
+
+	if nCols > 1 && numRows >= 1024 {
+		errs := make([]error, nCols)
+		var wg sync.WaitGroup
+		for i := 0; i < nCols; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				cols[idx], errs[idx] = decodeOne(rawChunks[idx])
+			}(i)
+		}
+		wg.Wait()
+		for _, err := range errs {
+			if err != nil {
+				return nil, err
+			}
+		}
+	} else {
+		for i := 0; i < nCols; i++ {
+			col, err := decodeOne(rawChunks[i])
+			if err != nil {
+				return nil, err
+			}
+			cols[i] = col
+		}
 	}
 
 	return dataframe.New(cols...)
@@ -248,9 +279,20 @@ func decodeInt32Column(name string, data []byte, defLevels []byte, n int) (*seri
 
 func decodeInt64Column(name string, data []byte, defLevels []byte, n int) (*series.Series, error) {
 	values := make([]int64, n)
+	validity := buildValidity(defLevels, n)
+	if validity == nil {
+		if n*8 > len(data) {
+			return nil, fmt.Errorf("golars: parquet: int64 data underflow for column %q", name)
+		}
+		for i := 0; i < n; i++ {
+			off := i * 8
+			values[i] = int64(binary.LittleEndian.Uint64(data[off : off+8]))
+		}
+		return series.NewInt64(name, values), nil
+	}
 	pos := 0
 	for i := 0; i < n; i++ {
-		if defLevels == nil || defLevels[i] != 0 {
+		if defLevels[i] != 0 {
 			if pos+8 > len(data) {
 				return nil, fmt.Errorf("golars: parquet: int64 data underflow for column %q", name)
 			}
@@ -258,16 +300,7 @@ func decodeInt64Column(name string, data []byte, defLevels []byte, n int) (*seri
 			pos += 8
 		}
 	}
-
-	validity := buildValidity(defLevels, n)
-	if validity != nil {
-		valid := make([]bool, n)
-		for i := 0; i < n; i++ {
-			valid[i] = defLevels[i] != 0
-		}
-		return series.NewInt64WithValidity(name, values, valid), nil
-	}
-	return series.NewInt64(name, values), nil
+	return series.New(name, array.NewInt64Array(values, validity)), nil
 }
 
 func decodeFloatColumn(name string, data []byte, defLevels []byte, n int) (*series.Series, error) {
@@ -298,34 +331,43 @@ func decodeFloatColumn(name string, data []byte, defLevels []byte, n int) (*seri
 
 func decodeDoubleColumn(name string, data []byte, defLevels []byte, n int) (*series.Series, error) {
 	values := make([]float64, n)
+	validity := buildValidity(defLevels, n)
+	if validity == nil {
+		if n*8 > len(data) {
+			return nil, fmt.Errorf("golars: parquet: double data underflow for column %q", name)
+		}
+		for i := 0; i < n; i++ {
+			off := i * 8
+			values[i] = math.Float64frombits(binary.LittleEndian.Uint64(data[off : off+8]))
+		}
+		return series.NewFloat64(name, values), nil
+	}
 	pos := 0
 	for i := 0; i < n; i++ {
-		if defLevels == nil || defLevels[i] != 0 {
+		if defLevels[i] != 0 {
 			if pos+8 > len(data) {
 				return nil, fmt.Errorf("golars: parquet: double data underflow for column %q", name)
 			}
-			bits := binary.LittleEndian.Uint64(data[pos : pos+8])
-			values[i] = math.Float64frombits(bits)
+			values[i] = math.Float64frombits(binary.LittleEndian.Uint64(data[pos : pos+8]))
 			pos += 8
 		}
 	}
-
-	validity := buildValidity(defLevels, n)
-	if validity != nil {
-		valid := make([]bool, n)
-		for i := 0; i < n; i++ {
-			valid[i] = defLevels[i] != 0
-		}
-		return series.NewFloat64WithValidity(name, values, valid), nil
-	}
-	return series.NewFloat64(name, values), nil
+	return series.New(name, array.NewFloat64Array(values, validity)), nil
 }
 
 func decodeByteArrayColumn(name string, data []byte, defLevels []byte, n int) (*series.Series, error) {
-	values := make([]string, n)
+	validity := buildValidity(defLevels, n)
+	outOffs := make([]int32, n+1)
+	// Exact byte length upper bound is len(data) - 4*validCount (at least 0).
+	estBytes := len(data)
+	if estBytes > n*4 {
+		estBytes -= n * 4
+	}
+	outData := make([]byte, 0, estBytes)
 	pos := 0
-	for i := 0; i < n; i++ {
-		if defLevels == nil || defLevels[i] != 0 {
+
+	if validity == nil {
+		for i := 0; i < n; i++ {
 			if pos+4 > len(data) {
 				return nil, fmt.Errorf("golars: parquet: byte_array length underflow for column %q", name)
 			}
@@ -334,18 +376,27 @@ func decodeByteArrayColumn(name string, data []byte, defLevels []byte, n int) (*
 			if pos+strLen > len(data) {
 				return nil, fmt.Errorf("golars: parquet: byte_array data underflow for column %q", name)
 			}
-			values[i] = string(data[pos : pos+strLen])
+			outData = append(outData, data[pos:pos+strLen]...)
 			pos += strLen
+			outOffs[i+1] = int32(len(outData))
 		}
+		return series.New(name, array.NewStringArrayFromBytes(outData, outOffs, nil)), nil
 	}
 
-	validity := buildValidity(defLevels, n)
-	if validity != nil {
-		valid := make([]bool, n)
-		for i := 0; i < n; i++ {
-			valid[i] = defLevels[i] != 0
+	for i := 0; i < n; i++ {
+		if defLevels[i] != 0 {
+			if pos+4 > len(data) {
+				return nil, fmt.Errorf("golars: parquet: byte_array length underflow for column %q", name)
+			}
+			strLen := int(binary.LittleEndian.Uint32(data[pos : pos+4]))
+			pos += 4
+			if pos+strLen > len(data) {
+				return nil, fmt.Errorf("golars: parquet: byte_array data underflow for column %q", name)
+			}
+			outData = append(outData, data[pos:pos+strLen]...)
+			pos += strLen
 		}
-		return series.NewStringWithValidity(name, values, valid), nil
+		outOffs[i+1] = int32(len(outData))
 	}
-	return series.NewString(name, values), nil
+	return series.New(name, array.NewStringArrayFromBytes(outData, outOffs, validity)), nil
 }

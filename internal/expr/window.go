@@ -4,12 +4,15 @@ import (
 	"bytes"
 	"fmt"
 	"math"
+	"runtime"
 	"strings"
+	"sync"
 	"unsafe"
 
 	"github.com/msjurset/golars/internal/array"
 	"github.com/msjurset/golars/internal/dataframe"
 	"github.com/msjurset/golars/internal/dtype"
+	"github.com/msjurset/golars/internal/pool"
 	"github.com/msjurset/golars/internal/series"
 )
 
@@ -39,18 +42,13 @@ func (w *windowExpr) Evaluate(ctx *Context) (*series.Series, error) {
 		return nil, fmt.Errorf("golars: window Over() requires at least one partition column")
 	}
 
-	// Get partition key columns.
-	keyCols := make([]*series.Series, len(w.partitionBy))
-	for i, name := range w.partitionBy {
-		col, err := df.Column(name)
-		if err != nil {
-			return nil, fmt.Errorf("golars: window Over: column %q not found", name)
-		}
-		keyCols[i] = col
+	// Build groupIDs using dataframe's parallel GroupBy.
+	gb, err := df.GroupBy(w.partitionBy...)
+	if err != nil {
+		return nil, fmt.Errorf("golars: window Over: %w", err)
 	}
-
-	// Build groupIDs using open-addressing hash table with FNV-1a hashing.
-	groupIDs, nGroups := windowBuildGroups(keyCols, n)
+	groupIDs := gb.GroupIDs()
+	nGroups := gb.NGroups()
 
 	// Try fast path: detect aggExpr(colExpr) pattern for Sum/Mean/Min/Max.
 	if agg, ok := w.inner.(*aggExpr); ok {
@@ -443,6 +441,84 @@ func windowAggTyped[T array.Numeric](srcCol *series.Series, groupIDs []int32, nG
 	validity := ta.Validity()
 	hasNulls := validity != nil
 	name := srcCol.Name()
+
+	// Parallel fast path for non-null data with cache-resident group count.
+	nWorkers := runtime.GOMAXPROCS(0)
+	if !hasNulls && n >= 16384 && nGroups > 0 && nGroups <= 65536 && nWorkers > 1 && (op == aggSum || op == aggMean) {
+		chunkSize := (n + nWorkers - 1) / nWorkers
+		partSums := make([][]float64, nWorkers)
+		var partCnts [][]int32
+		if op == aggMean {
+			partCnts = make([][]int32, nWorkers)
+		}
+		var wg sync.WaitGroup
+		for w := 0; w < nWorkers; w++ {
+			start := w * chunkSize
+			end := start + chunkSize
+			if end > n {
+				end = n
+			}
+			if start >= end {
+				break
+			}
+			wg.Add(1)
+			go func(wid, s, e int) {
+				defer wg.Done()
+				acc := make([]float64, nGroups)
+				if op == aggMean {
+					cnt := make([]int32, nGroups)
+					for i := s; i < e; i++ {
+						gid := groupIDs[i]
+						acc[gid] += float64(vals[i])
+						cnt[gid]++
+					}
+					partCnts[wid] = cnt
+				} else {
+					for i := s; i < e; i++ {
+						acc[groupIDs[i]] += float64(vals[i])
+					}
+				}
+				partSums[wid] = acc
+			}(w, start, end)
+		}
+		wg.Wait()
+
+		groupVals := partSums[0]
+		for w := 1; w < nWorkers; w++ {
+			if partSums[w] == nil {
+				continue
+			}
+			ps := partSums[w]
+			for g := 0; g < nGroups; g++ {
+				groupVals[g] += ps[g]
+			}
+		}
+		if op == aggMean {
+			cnts := partCnts[0]
+			for w := 1; w < nWorkers; w++ {
+				if partCnts[w] == nil {
+					continue
+				}
+				pc := partCnts[w]
+				for g := 0; g < nGroups; g++ {
+					cnts[g] += pc[g]
+				}
+			}
+			for g := 0; g < nGroups; g++ {
+				if cnts[g] > 0 {
+					groupVals[g] /= float64(cnts[g])
+				}
+			}
+		}
+
+		result := make([]float64, n)
+		pool.ParallelDo(n, 4096, func(start, end int) {
+			for i := start; i < end; i++ {
+				result[i] = groupVals[groupIDs[i]]
+			}
+		})
+		return series.NewFloat64(name, result), nil
+	}
 
 	// Compute per-group aggregation values.
 	groupVals := make([]float64, nGroups)

@@ -2,15 +2,19 @@ package series
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/msjurset/golars/internal/array"
+	"github.com/msjurset/golars/internal/bitmap"
 	"github.com/msjurset/golars/internal/dtype"
+	"github.com/msjurset/golars/internal/pool"
 )
 
 // StrAccessor provides string operations on a String Series.
@@ -99,9 +103,80 @@ func (a *StrAccessor) EndsWith(suffix string) *Series {
 	return NewBoolean(a.s.name, data)
 }
 
+// isAllASCII checks whether b contains only ASCII bytes (< 0x80) using 8-byte
+// word loads.
+func isAllASCII(b []byte) bool {
+	i := 0
+	for ; i+8 <= len(b); i += 8 {
+		if binary.LittleEndian.Uint64(b[i:])&0x8080808080808080 != 0 {
+			return false
+		}
+	}
+	for ; i < len(b); i++ {
+		if b[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+// transformCaseASCII tries to transform the entire flat byte buffer of sa in
+// parallel assuming pure ASCII. Returns nil if any non-ASCII byte is encountered.
+func transformCaseASCII(name string, sa *array.StringArray, toUpper bool) *Series {
+	srcData := sa.Data()
+	srcOffs := sa.Offsets()
+	nBytes := len(srcData)
+
+	outData := make([]byte, nBytes)
+	var nonASCII atomic.Bool
+
+	pool.ParallelDo(nBytes, 8192, func(start, end int) {
+		if nonASCII.Load() {
+			return
+		}
+		if !isAllASCII(srcData[start:end]) {
+			nonASCII.Store(true)
+			return
+		}
+		if toUpper {
+			for i := start; i < end; i++ {
+				b := srcData[i]
+				if b >= 'a' && b <= 'z' {
+					b -= 32
+				}
+				outData[i] = b
+			}
+		} else {
+			for i := start; i < end; i++ {
+				b := srcData[i]
+				if b >= 'A' && b <= 'Z' {
+					b += 32
+				}
+				outData[i] = b
+			}
+		}
+	})
+
+	if nonASCII.Load() {
+		return nil
+	}
+
+	outOffs := make([]int32, len(srcOffs))
+	copy(outOffs, srcOffs)
+
+	var valClone *bitmap.Bitmap
+	if v := sa.Validity(); v != nil {
+		valClone = v.Clone()
+	}
+	return New(name, array.NewStringArrayFromBytes(outData, outOffs, valClone))
+}
+
 // ToUpper returns a new String Series with all characters uppercased.
 func (a *StrAccessor) ToUpper() *Series {
 	sa := a.s.arr.(*array.StringArray)
+	if fast := transformCaseASCII(a.s.name, sa, true); fast != nil {
+		return fast
+	}
 	n := sa.Len()
 	data := make([]string, n)
 
@@ -125,6 +200,9 @@ func (a *StrAccessor) ToUpper() *Series {
 // ToLower returns a new String Series with all characters lowercased.
 func (a *StrAccessor) ToLower() *Series {
 	sa := a.s.arr.(*array.StringArray)
+	if fast := transformCaseASCII(a.s.name, sa, false); fast != nil {
+		return fast
+	}
 	n := sa.Len()
 	data := make([]string, n)
 

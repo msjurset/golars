@@ -7,6 +7,7 @@ import (
 	"github.com/msjurset/golars/internal/array"
 	"github.com/msjurset/golars/internal/bitmap"
 	"github.com/msjurset/golars/internal/dtype"
+	"github.com/msjurset/golars/internal/pool"
 	"github.com/msjurset/golars/internal/series"
 )
 
@@ -171,63 +172,100 @@ func whenTyped[T any](ba *array.BooleanArray, thenS, otherS *series.Series, n in
 	if !anyNulls && thenScalar && otherScalar {
 		tv := thenVals[0]
 		ov := otherVals[0]
-		for wi, w := range condWords {
-			base := wi * 64
-			remaining := n - base
-			if remaining > 64 {
-				remaining = 64
+		pool.ParallelDo(len(condWords), 64, func(startW, endW int) {
+			for wi := startW; wi < endW; wi++ {
+				w := condWords[wi]
+				base := wi * 64
+				remaining := n - base
+				if remaining > 64 {
+					remaining = 64
+				}
+				if w == 0 {
+					for j := 0; j < remaining; j++ {
+						result[base+j] = ov
+					}
+					continue
+				}
+				if w == ^uint64(0) || (remaining < 64 && w == (1<<uint(remaining))-1) {
+					for j := 0; j < remaining; j++ {
+						result[base+j] = tv
+					}
+					continue
+				}
+				for j := 0; j < remaining; j++ {
+					if (w>>uint(j))&1 != 0 {
+						result[base+j] = tv
+					} else {
+						result[base+j] = ov
+					}
+				}
 			}
-			// Set all to otherwise value, then overwrite true positions
-			for j := 0; j < remaining; j++ {
-				result[base+j] = ov
-			}
-			for bw := w; bw != 0; {
-				j := bits.TrailingZeros64(bw)
-				result[base+j] = tv
-				bw &= bw - 1
-			}
-		}
+		})
 		return series.New(name, array.NewTypedArray(result, dt, nil)), nil
 	}
 
 	// Fast path: no nulls anywhere, scalar then + array other (or vice versa)
 	if !anyNulls && hasOther {
-		for wi, w := range condWords {
-			base := wi * 64
-			remaining := n - base
-			if remaining > 64 {
-				remaining = 64
+		pool.ParallelDo(len(condWords), 64, func(startW, endW int) {
+			for wi := startW; wi < endW; wi++ {
+				w := condWords[wi]
+				base := wi * 64
+				remaining := n - base
+				if remaining > 64 {
+					remaining = 64
+				}
+				if thenScalar && !otherScalar {
+					tv := thenVals[0]
+					if w == 0 {
+						copy(result[base:base+remaining], otherVals[base:base+remaining])
+					} else if w == ^uint64(0) || (remaining < 64 && w == (1<<uint(remaining))-1) {
+						for j := 0; j < remaining; j++ {
+							result[base+j] = tv
+						}
+					} else {
+						copy(result[base:base+remaining], otherVals[base:base+remaining])
+						for bw := w; bw != 0; {
+							j := bits.TrailingZeros64(bw)
+							result[base+j] = tv
+							bw &= bw - 1
+						}
+					}
+				} else if !thenScalar && otherScalar {
+					ov := otherVals[0]
+					if w == 0 {
+						for j := 0; j < remaining; j++ {
+							result[base+j] = ov
+						}
+					} else if w == ^uint64(0) || (remaining < 64 && w == (1<<uint(remaining))-1) {
+						copy(result[base:base+remaining], thenVals[base:base+remaining])
+					} else {
+						copy(result[base:base+remaining], thenVals[base:base+remaining])
+						inverted := ^w
+						if remaining < 64 {
+							inverted &= (1 << remaining) - 1
+						}
+						for bw := inverted; bw != 0; {
+							j := bits.TrailingZeros64(bw)
+							result[base+j] = ov
+							bw &= bw - 1
+						}
+					}
+				} else {
+					if w == 0 {
+						copy(result[base:base+remaining], otherVals[base:base+remaining])
+					} else if w == ^uint64(0) || (remaining < 64 && w == (1<<uint(remaining))-1) {
+						copy(result[base:base+remaining], thenVals[base:base+remaining])
+					} else {
+						copy(result[base:base+remaining], otherVals[base:base+remaining])
+						for bw := w; bw != 0; {
+							j := bits.TrailingZeros64(bw)
+							result[base+j] = thenVals[base+j]
+							bw &= bw - 1
+						}
+					}
+				}
 			}
-			if thenScalar && !otherScalar {
-				tv := thenVals[0]
-				copy(result[base:base+remaining], otherVals[base:base+remaining])
-				for bw := w; bw != 0; {
-					j := bits.TrailingZeros64(bw)
-					result[base+j] = tv
-					bw &= bw - 1
-				}
-			} else if !thenScalar && otherScalar {
-				ov := otherVals[0]
-				copy(result[base:base+remaining], thenVals[base:base+remaining])
-				inverted := ^w
-				if remaining < 64 {
-					inverted &= (1 << remaining) - 1
-				}
-				for bw := inverted; bw != 0; {
-					j := bits.TrailingZeros64(bw)
-					result[base+j] = ov
-					bw &= bw - 1
-				}
-			} else {
-				// Both arrays, no nulls
-				copy(result[base:base+remaining], otherVals[base:base+remaining])
-				for bw := w; bw != 0; {
-					j := bits.TrailingZeros64(bw)
-					result[base+j] = thenVals[base+j]
-					bw &= bw - 1
-				}
-			}
-		}
+		})
 		return series.New(name, array.NewTypedArray(result, dt, nil)), nil
 	}
 

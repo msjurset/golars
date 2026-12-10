@@ -3,6 +3,7 @@ package dataframe
 import (
 	"bytes"
 	"fmt"
+	"runtime"
 	"slices"
 	"sync"
 
@@ -71,28 +72,136 @@ func (df *DataFrame) SortBy(colNames []string, descending []bool) (*DataFrame, e
 		}
 	}
 
-	// Pre-build comparators for each sort column.
-	cmps := make([]func(i, j int) int, len(sortCols))
-	for k, col := range sortCols {
-		cmps[k] = buildComparator(col, descending[k])
-	}
-
 	// Build index permutation.
 	indices := make([]int, df.height)
 	for i := range indices {
 		indices[i] = i
 	}
 
-	slices.SortStableFunc(indices, func(a, b int) int {
-		for _, cmp := range cmps {
-			if c := cmp(a, b); c != 0 {
+	var cmp func(a, b int) int
+	if len(sortCols) == 2 && !sortCols[0].HasNulls() && !sortCols[1].HasNulls() &&
+		sortCols[0].DataType() == dtype.String && sortCols[1].DataType() == dtype.Float64 {
+		sa := sortCols[0].Array().(*array.StringArray)
+		sData := sa.Data()
+		sOffs := sa.Offsets()
+		fVals := sortCols[1].Array().(*array.TypedArray[float64]).Values()
+		d0, d1 := descending[0], descending[1]
+		cmp = func(a, b int) int {
+			c := bytes.Compare(sData[sOffs[a]:sOffs[a+1]], sData[sOffs[b]:sOffs[b+1]])
+			if c != 0 {
+				if d0 {
+					return -c
+				}
 				return c
 			}
+			va, vb := fVals[a], fVals[b]
+			if va < vb {
+				if d1 {
+					return 1
+				}
+				return -1
+			}
+			if va > vb {
+				if d1 {
+					return -1
+				}
+				return 1
+			}
+			return 0
 		}
-		return 0
-	})
+	} else {
+		// Pre-build comparators for each sort column.
+		cmps := make([]func(i, j int) int, len(sortCols))
+		for k, col := range sortCols {
+			cmps[k] = buildComparator(col, descending[k])
+		}
+		cmp = func(a, b int) int {
+			for _, fn := range cmps {
+				if c := fn(a, b); c != 0 {
+					return c
+				}
+			}
+			return 0
+		}
+	}
+
+	parallelSortStableFunc(indices, cmp)
 
 	return df.take(indices), nil
+}
+
+// parallelSortStableFunc performs a parallel stable merge sort on indices when
+// n is large enough to benefit from multiple cores.
+func parallelSortStableFunc(indices []int, cmp func(a, b int) int) {
+	n := len(indices)
+	procs := runtime.GOMAXPROCS(0)
+	if n < 8192 || procs <= 1 {
+		slices.SortStableFunc(indices, cmp)
+		return
+	}
+
+	// Pick largest power of 2 <= procs (e.g. 8 on 10-core).
+	nChunks := 1
+	for nChunks*2 <= procs {
+		nChunks *= 2
+	}
+
+	// Compute chunk boundaries.
+	bounds := make([]int, nChunks+1)
+	for i := 0; i <= nChunks; i++ {
+		bounds[i] = i * n / nChunks
+	}
+
+	// Sort each chunk in parallel.
+	var wg sync.WaitGroup
+	for c := 0; c < nChunks; c++ {
+		wg.Add(1)
+		go func(lo, hi int) {
+			defer wg.Done()
+			slices.SortStableFunc(indices[lo:hi], cmp)
+		}(bounds[c], bounds[c+1])
+	}
+	wg.Wait()
+
+	// Bottom-up parallel stable merge tree.
+	buf := make([]int, n)
+	src, dst := indices, buf
+	for width := 1; width < nChunks; width *= 2 {
+		step := width * 2
+		for c := 0; c < nChunks; c += step {
+			lo := bounds[c]
+			mid := bounds[c+width]
+			hi := bounds[c+step]
+			wg.Add(1)
+			go func(l, m, r int) {
+				defer wg.Done()
+				mergeStable(src[l:m], src[m:r], dst[l:r], cmp)
+			}(lo, mid, hi)
+		}
+		wg.Wait()
+		src, dst = dst, src
+	}
+
+	// If the final sorted result ended up in buf, copy it back into indices.
+	if &src[0] != &indices[0] {
+		copy(indices, src)
+	}
+}
+
+func mergeStable(left, right, dst []int, cmp func(a, b int) int) {
+	i, j, k := 0, 0, 0
+	for i < len(left) && j < len(right) {
+		if cmp(left[i], right[j]) <= 0 {
+			dst[k] = left[i]
+			i++
+		} else {
+			dst[k] = right[j]
+			j++
+		}
+		k++
+	}
+	copy(dst[k:], left[i:])
+	copy(dst[k+len(left)-i:], right[j:])
 }
 
 // buildComparator creates a pre-bound comparison function for a single sort

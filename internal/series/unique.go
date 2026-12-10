@@ -78,6 +78,10 @@ func uniqueInt64(s *Series) *Series {
 	}
 	vals := ta.Values()
 
+	if !s.HasNulls() && n >= 16384 {
+		return uniqueInt64Parallel(s.name, vals)
+	}
+
 	// Flat value hash set: store int64 values directly, use byte array for occupancy.
 	// This gives 8 bytes per slot (value) + 1 byte (occupied), much smaller than
 	// 16 bytes per struct slot, improving cache utilization for large tables.
@@ -499,6 +503,9 @@ func uniqueString(s *Series) *Series {
 	n := sa.Len()
 	if n == 0 {
 		return s
+	}
+	if !s.HasNulls() {
+		return uniqueStringParallel(s.name, sa)
 	}
 	mask := bitmap.NewEmpty(n)
 

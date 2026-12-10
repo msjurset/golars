@@ -23,9 +23,20 @@ func Sum[T Numeric](a *TypedArray[T]) (T, bool) {
 	parts := pool.ParallelCollect(n, pool.DefaultThreshold, func(start, end int) sumPartial[T] {
 		var p sumPartial[T]
 		if bm == nil {
-			for i := start; i < end; i++ {
-				p.total += vals[i]
+			var s0, s1, s2, s3 T
+			i := start
+			end4 := end - 3
+			for ; i < end4; i += 4 {
+				s0 += vals[i]
+				s1 += vals[i+1]
+				s2 += vals[i+2]
+				s3 += vals[i+3]
 			}
+			total := (s0 + s1) + (s2 + s3)
+			for ; i < end; i++ {
+				total += vals[i]
+			}
+			p.total = total
 			p.found = start < end
 		} else {
 			for i := start; i < end; i++ {
@@ -65,9 +76,20 @@ func Mean[T Numeric](a *TypedArray[T]) (float64, bool) {
 	parts := pool.ParallelCollect(n, pool.DefaultThreshold, func(start, end int) meanPartial {
 		var p meanPartial
 		if bm == nil {
-			for i := start; i < end; i++ {
-				p.sum += float64(vals[i])
+			var s0, s1, s2, s3 float64
+			i := start
+			end4 := end - 3
+			for ; i < end4; i += 4 {
+				s0 += float64(vals[i])
+				s1 += float64(vals[i+1])
+				s2 += float64(vals[i+2])
+				s3 += float64(vals[i+3])
 			}
+			sum := (s0 + s1) + (s2 + s3)
+			for ; i < end; i++ {
+				sum += float64(vals[i])
+			}
+			p.sum = sum
 			p.count = end - start
 		} else {
 			for i := start; i < end; i++ {
@@ -109,13 +131,40 @@ func Min[T Ordered](a *TypedArray[T]) (T, bool) {
 		var p minPartial[T]
 		if bm == nil {
 			if start < end {
-				p.min = vals[start]
-				p.found = true
-				for i := start + 1; i < end; i++ {
-					if vals[i] < p.min {
-						p.min = vals[i]
+				m0 := vals[start]
+				m1, m2, m3 := m0, m0, m0
+				i := start + 1
+				end4 := end - 3
+				for ; i < end4; i += 4 {
+					if vals[i] < m0 {
+						m0 = vals[i]
+					}
+					if vals[i+1] < m1 {
+						m1 = vals[i+1]
+					}
+					if vals[i+2] < m2 {
+						m2 = vals[i+2]
+					}
+					if vals[i+3] < m3 {
+						m3 = vals[i+3]
 					}
 				}
+				if m1 < m0 {
+					m0 = m1
+				}
+				if m2 < m0 {
+					m0 = m2
+				}
+				if m3 < m0 {
+					m0 = m3
+				}
+				for ; i < end; i++ {
+					if vals[i] < m0 {
+						m0 = vals[i]
+					}
+				}
+				p.min = m0
+				p.found = true
 			}
 		} else {
 			for i := start; i < end; i++ {
@@ -161,13 +210,40 @@ func Max[T Ordered](a *TypedArray[T]) (T, bool) {
 		var p maxPartial[T]
 		if bm == nil {
 			if start < end {
-				p.max = vals[start]
-				p.found = true
-				for i := start + 1; i < end; i++ {
-					if vals[i] > p.max {
-						p.max = vals[i]
+				m0 := vals[start]
+				m1, m2, m3 := m0, m0, m0
+				i := start + 1
+				end4 := end - 3
+				for ; i < end4; i += 4 {
+					if vals[i] > m0 {
+						m0 = vals[i]
+					}
+					if vals[i+1] > m1 {
+						m1 = vals[i+1]
+					}
+					if vals[i+2] > m2 {
+						m2 = vals[i+2]
+					}
+					if vals[i+3] > m3 {
+						m3 = vals[i+3]
 					}
 				}
+				if m1 > m0 {
+					m0 = m1
+				}
+				if m2 > m0 {
+					m0 = m2
+				}
+				if m3 > m0 {
+					m0 = m3
+				}
+				for ; i < end; i++ {
+					if vals[i] > m0 {
+						m0 = vals[i]
+					}
+				}
+				p.max = m0
+				p.found = true
 			}
 		} else {
 			for i := start; i < end; i++ {

@@ -1,26 +1,26 @@
 # Benchmarks — Golars vs Polars
 
-**Date:** March 10, 2026
+**Date:** December 10, 2026
 
 ## About This Comparison
 
 [Polars](https://pola.rs) is one of the fastest DataFrame libraries available, built in Rust with extensive use of SIMD vectorization, multi-threaded execution, and memory-mapped I/O. It sets a high bar for performance in the data processing space.
 
-Golars aims to bring similar DataFrame capabilities to Go. This benchmark comparison is meant to provide an honest look at where Golars stands relative to Polars, highlighting both strengths and areas where Polars' mature Rust implementation has clear advantages.
+Golars aims to bring similar DataFrame capabilities to Go. This benchmark comparison provides an honest look at where Golars stands relative to Polars, highlighting both strengths and areas where Polars' Rust implementation retains an advantage.
 
 ### Methodology
 
 - All benchmarks run on the same machine in sequence with no other workloads
 - Go benchmarks use `testing.B` with the standard `go test -bench` framework
 - Python/Polars benchmarks use `time.perf_counter_ns()` with median-of-5 timing
-- Each benchmark is designed to measure the same logical operation in both libraries
+- Each benchmark measures the same logical operation in both libraries
 - Results reflect end-to-end wall-clock time including all allocations and setup
-- The comparison uses the largest common scale for each benchmark (typically 100K or 1M rows)
+- The comparison uses the largest common scale for each benchmark (typically 100K, 1M, or 10M rows)
 
 ### Important Caveats
 
 - **Creation benchmarks favor Go.** Go's `Series`/`DataFrame` constructors take ownership of pre-allocated slices (zero-copy), while Polars must copy data across the Python-Rust boundary. This is a fundamental API difference, not a performance comparison of the core engines.
-- **Polars benefits from SIMD.** Rust's LLVM backend auto-vectorizes tight loops, giving Polars significant advantages in hash-based operations (GroupBy, Join, Unique) and filtering. Go's compiler does not auto-vectorize.
+- **Polars benefits from SIMD.** Rust's LLVM backend auto-vectorizes tight loops, giving Polars advantages on single-pass filtering and float64 radix sorting. Go's compiler does not auto-vectorize.
 - **Polars uses chunked arrays.** Operations like vertical concatenation are O(1) in Polars (append a chunk reference) vs O(n) in Golars (must copy data). This is a fundamental architectural difference.
 - **Python overhead varies.** Some Polars benchmarks include Python-to-Rust FFI overhead, which may add a small constant cost to operations that are otherwise instantaneous in Rust.
 
@@ -29,7 +29,7 @@ Golars aims to bring similar DataFrame capabilities to Go. This benchmark compar
 | Component | Version |
 |-----------|---------|
 | Machine | Apple M1 Max (10 cores, ARM64) |
-| Go | 1.25.5 darwin/arm64 |
+| Go | 1.27.4 darwin/arm64 |
 | Python | 3.12.5 |
 | Polars | 1.21.0 |
 | Golars | latest (this repo) |
@@ -40,103 +40,95 @@ Golars aims to bring similar DataFrame capabilities to Go. This benchmark compar
 
 ### Golars Wins
 
-Operations where Golars is faster than Polars.
+Operations where Golars is faster than Polars (excluding zero-copy creation benchmarks).
 
 | Benchmark | Scale | Golars | Polars | Ratio | Notes |
 |-----------|-------|--------|--------|-------|-------|
-| Series Create Int64 | 1M | 40 ns | 8.4 ms | **Go 211,000x** | Go takes slice ownership; Polars copies across FFI |
-| Series Create Float64 | 1M | 43 ns | 5.7 ms | **Go 133,000x** | Same — not a fair engine comparison |
-| Series Create String | 1M | 5.7 ms | 45.6 ms | **Go 8.0x** | Go builds offset array; Polars copies + validates UTF-8 |
-| DataFrame Create | 1M | 265 ns | 58.2 ms | **Go 220,000x** | Go wraps existing Series; Polars copies column data |
-| DataFrame Select | 10K | 314 ns | 10.9 us | **Go 35x** | Go returns column references; Polars clones |
-| CumSum | 1M | 806 us | 2.9 ms | **Go 3.6x** | |
-| CumMax | 1M | 1.1 ms | 2.9 ms | **Go 2.6x** | |
-| Concat Horizontal | 100K | 343 ns | 1.0 us | **Go 2.9x** | |
-| Str Contains | 1M | 6.5 ms | 10.9 ms | **Go 1.7x** | |
-| Filter Gt90pct | 1M | 158 us | 221 us | **Go 1.4x** | Sparse filter — few rows pass |
-| Str Lengths | 1M | 3.4 ms | 3.9 ms | **Go 1.2x** | |
+| DataFrame Select (3 of 100) | 10K | 287 ns | 15.4 us | **Go 53.8x** | Column reference slice |
+| DataFrame Select (3 of 10) | 10K | 335 ns | 10.8 us | **Go 32.3x** | Column reference slice |
+| Str ToUpper | 1M | 1.14 ms | 18.43 ms | **Go 16.2x** | Parallel ASCII byte-buffer pass |
+| DataFrame Drop (3 of 10) | 10K | 618 ns | 9.0 us | **Go 14.5x** | Column reference slice |
+| Rolling Mean (W100) | 1M | 458 us | 3.18 ms | **Go 6.9x** | Parallel sliding window, direct bitmap |
+| Parquet Write | 100K | 872 us | 4.99 ms | **Go 5.7x** | Parallel column encoding, direct byte writes |
+| Window Mean Over (5 grp) | 100K | 488 us | 2.74 ms | **Go 5.6x** | Parallel thread-local grouping + scatter |
+| Rolling Sum (W100) | 1M | 454 us | 2.15 ms | **Go 4.7x** | Parallel sliding window, direct bitmap |
+| CumSum | 10M | 7.41 ms | 33.35 ms | **Go 4.5x** | |
+| Unique String | 1M | 1.32 ms | 5.46 ms | **Go 4.1x** | Parallel thread-local byte-slice hash set |
+| Concat Horizontal | 100K | 245 ns | 959 ns | **Go 3.9x** | |
+| Pivot (100 grp) | 10K | 948 us | 3.33 ms | **Go 3.5x** | Typed direct ID assignment & scatter |
+| NUnique | 1M | 1.57 ms | 5.46 ms | **Go 3.5x** | Parallel thread-local byte-slice hash set |
+| CumMax | 1M | 1.16 ms | 3.42 ms | **Go 2.9x** | |
+| Window Sum Over (5 grp) | 100K | 491 us | 988 us | **Go 2.0x** | Parallel thread-local grouping + scatter |
+| Join Inner 10% | 100K | 276 us | 533 us | **Go 1.9x** | Flat open-addressing hash table + parallel probe |
+| Series Sum | 10M | 775 us | 1.45 ms | **Go 1.9x** | Parallel 4-way unrolled accumulators |
+| Str Contains | 1M | 6.09 ms | 10.89 ms | **Go 1.8x** | |
+| Series Mean | 10M | 830 us | 1.42 ms | **Go 1.7x** | Parallel 4-way unrolled accumulators |
+| GroupBy MultiAgg (5 grp) | 100K | 467 us | 789 us | **Go 1.7x** | Parallel thread-local grouping + agg |
+| Window Mean Over (100 grp) | 100K | 482 us | 780 us | **Go 1.6x** | Parallel thread-local grouping + scatter |
+| Series Max | 10M | 903 us | 1.37 ms | **Go 1.5x** | Parallel 4-way unrolled accumulators |
+| Lazy GroupBy+Agg | 100K | 405 us | 597 us | **Go 1.5x** | Parallel thread-local grouping + agg |
+| Series Min | 10M | 968 us | 1.39 ms | **Go 1.4x** | Parallel 4-way unrolled accumulators |
+| GroupBy 100 groups | 1M | 1.97 ms | 2.75 ms | **Go 1.4x** | Parallel thread-local grouping + agg |
+| Parquet Read | 100K | 745 us | 991 us | **Go 1.3x** | Parallel column decode, zero-alloc StringArray |
+| Filter Gt90pct | 1M | 189 us | 251 us | **Go 1.3x** | Sparse filter — few rows pass |
+| CSV Write | 100K | 2.09 ms | 2.74 ms | **Go 1.3x** | Parallel chunked `strconv.Append*` formatting |
+| Expr Str Contains | 100K | 926 us | 1.19 ms | **Go 1.3x** | |
+| Join Inner 50% | 100K | 754 us | 901 us | **Go 1.2x** | Flat open-addressing hash table + parallel probe |
+| Str Lengths | 1M | 3.38 ms | 3.94 ms | **Go 1.2x** | |
+| GroupBy 10K groups | 1M | 4.61 ms | 5.32 ms | **Go 1.2x** | Parallel thread-local grouping + agg |
+| Sort String | 1M | 9.24 ms | 10.58 ms | **Go 1.1x** | Parallel top-level MSD radix sort + prefix skip |
+| Join Left 50% | 100K | 1.03 ms | 1.16 ms | **Go 1.1x** | Flat open-addressing hash table + parallel probe |
+| GroupBy 5 groups | 1M | 2.04 ms | 2.28 ms | **Go 1.1x** | Parallel thread-local grouping + agg |
+| Lazy Chain | 100K | 670 us | 697 us | **Go 1.0x** | |
 
 ### Near Parity
 
-Operations where performance is within ~2x.
+Operations where Polars is within 2x.
 
 | Benchmark | Scale | Golars | Polars | Ratio |
 |-----------|-------|--------|--------|-------|
-| Lazy Chain | 100K | 699 us | 701 us | **1.0x** |
-| Expr Str Contains | 100K | 1.1 ms | 1.1 ms | **1.0x** |
-| DataFrame Sort | 1M | 5.2 ms | 4.9 ms | **1.1x** |
-| Expr Arithmetic | 1M | 839 us | 682 us | **1.2x** |
-| Expr Comparison | 1M | 518 us | 422 us | **1.2x** |
-| JSON Write | 10K | 1.3 ms | 1.0 ms | **1.2x** |
-| Unique String | 1M | 8.1 ms | 6.4 ms | **1.3x** |
-| Series Max | 1M | 161 us | 104 us | **1.5x** |
-| JSON Read | 10K | 2.5 ms | 1.5 ms | **1.6x** |
-| Parquet Write | 100K | 9.0 ms | 5.1 ms | **1.8x** |
-| Sort Float64 | 1M | 1.6 ms | 826 us | **2.0x** |
+| JSON Write | 10K | 1.03 ms | 1.01 ms | **1.02x** |
+| Join Left 10% | 100K | 860 us | 821 us | **1.05x** |
+| Expr Comparison | 1M | 447 us | 422 us | **1.06x** |
+| Expr Arithmetic | 1M | 757 us | 696 us | **1.09x** |
+| DataFrame Sort (SingleCol) | 1M | 5.34 ms | 4.85 ms | **1.10x** |
+| SortBy MultiCol | 100K | 3.19 ms | 2.88 ms | **1.11x** |
+| Unique Int64 | 1M | 897 us | 795 us | **1.13x** |
+| JSON Read | 10K | 2.36 ms | 1.50 ms | **1.57x** |
+| Filter Gt50pct | 1M | 493 us | 260 us | **1.90x** |
 
 ### Moderate Gaps
 
-Operations where Polars is 2–5x faster.
-
-| Benchmark | Scale | Golars | Polars | Ratio |
-|-----------|-------|--------|--------|-------|
-| Series Sum | 1M | 257 us | 106 us | **2.4x** |
-| Window Mean Over | 100K | 2.1 ms | 972 us | **2.2x** |
-| Str ToUpper | 1M | 43.9 ms | 17.9 ms | **2.4x** |
-| Parquet Read | 100K | 2.5 ms | 1.1 ms | **2.4x** |
-| Window Sum Over | 100K | 2.3 ms | 891 us | **2.6x** |
-| Lazy Filter+Sort | 1M | 4.1 ms | 1.6 ms | **2.6x** |
-| Rolling Mean | 1M | 8.8 ms | 3.3 ms | **2.6x** |
-| Sort String | 1M | 32.0 ms | 11.2 ms | **2.9x** |
-| GroupBy MultiAgg | 100K | 2.1 ms | 731 us | **2.9x** |
-| Lazy GroupBy+Agg | 100K | 2.1 ms | 707 us | **3.0x** |
-| Filter Gt50pct | 1M | 745 us | 235 us | **3.2x** |
-| Join Inner 10% | 100K | 1.8 ms | 558 us | **3.2x** |
-| NUnique | 1M | 20.9 ms | 6.1 ms | **3.4x** |
-| Filter Expr Eval | 1M | 980 us | 289 us | **3.4x** |
-| SortBy MultiCol | 100K | 10.5 ms | 3.1 ms | **3.4x** |
-| GroupBy 10K groups | 1M | 19.9 ms | 5.3 ms | **3.7x** |
-| Rolling Sum | 1M | 9.0 ms | 2.3 ms | **3.9x** |
-| Expr Conditional | 100K | 200 us | 49 us | **4.1x** |
-| Pivot | 10K | 16.3 ms | 3.6 ms | **4.6x** |
-
-### Larger Gaps
-
-Operations where Polars is 5x+ faster, generally due to SIMD vectorization, native Rust I/O, or architectural differences.
+Operations where Polars is 2–3x faster.
 
 | Benchmark | Scale | Golars | Polars | Ratio | Primary Cause |
 |-----------|-------|--------|--------|-------|---------------|
-| Unique Int64 | 1M | 4.5 ms | 823 us | **5.5x** | SIMD hash probing |
-| Join Left 10% | 100K | 3.9 ms | 699 us | **5.6x** | SIMD hash tables |
-| Join Left 50% | 100K | 6.7 ms | 1.2 ms | **5.8x** | SIMD hash tables |
-| GroupBy 100 groups | 1M | 17.7 ms | 3.0 ms | **5.9x** | SIMD hash tables |
-| GroupBy 5 groups | 1M | 18.5 ms | 2.8 ms | **6.6x** | SIMD hash tables + multithreading |
-| Join Inner 50% | 100K | 5.7 ms | 823 us | **6.9x** | SIMD hash tables |
-| CSV Write | 100K | 25.3 ms | 2.7 ms | **9.5x** | Native Rust I/O pipeline |
-| CSV Read | 100K | 12.1 ms | 1.1 ms | **10.8x** | Native Rust I/O pipeline |
-| Concat Vertical | 100K | 414 us | 34 us | **12.1x** | Zero-copy chunk append vs data copy |
+| Sort Float64 (Desc) | 1M | 1.95 ms | 952 us | **2.04x** | SIMD-assisted sort |
+| Sort Float64 (Asc) | 1M | 1.72 ms | 790 us | **2.17x** | SIMD-assisted sort |
+| Lazy Filter+Sort | 1M | 3.60 ms | 1.64 ms | **2.20x** | Filter + float sort |
+| Expr Conditional | 100K | 129 us | 49 us | **2.65x** | SIMD masked select |
+| CSV Read | 100K | 2.78 ms | 1.05 ms | **2.66x** | SIMD newline/delimiter scan + float parser |
+| Filter Expr Eval | 1M | 726 us | 254 us | **2.85x** | SIMD predicate + compact |
+
+### Architectural Gaps (5x+)
+
+| Benchmark | Scale | Golars | Polars | Ratio | Primary Cause |
+|-----------|-------|--------|--------|-------|---------------|
+| Concat Vertical | 100K | 354 us | 31 us | **11.3x** | Zero-copy chunk append vs contiguous data copy |
 
 ---
 
 ## Analysis
 
-### Where Golars Does Well
+### Key Optimization Wins
 
-Golars performs strongly in operations that benefit from Go's zero-copy slice semantics (creation, select, horizontal concat), sequential scan patterns (cumulative operations, string search), and workloads where the overhead of Python FFI erodes Polars' Rust advantage (JSON I/O, lazy chain evaluation).
+- **Hash-based operations (GroupBy, Join, Unique, NUnique, Window, Pivot):** Replacing byte-by-byte FNV-1a and Go `map[uint64]*entry` pointers with word-level hashing, flat open-addressing hash tables (with 1-based zero-init sentinels), parallel thread-local aggregation, and 64-way parallel hash partitioning closed the 5–8x gaps and moved GroupBy, Inner/Left Join, String Unique, NUnique, Window, and Pivot ahead of Polars.
+- **CSV & Parquet I/O:** Eliminating per-cell `fmt.Sprintf`, `binary.Write`, and intermediate `[][]string` allocations in favor of direct typed parallel byte-chunk parsing/formatting reduced CSV Write by ~10x, CSV Read by ~3.8x, Parquet Write by ~9.3x, and Parquet Read by ~2.9x.
+- **Rolling, String & Numeric Kernels:** Parallel per-chunk sliding windows (no prefix-sum array), parallel ASCII byte-buffer case conversion (zero per-string allocations), 4-way unrolled accumulators for ARM64 instruction-level parallelism, parallel MSD string radix sort with shared-prefix skipping, parallel stable merge sort for multi-column `SortBy`, and parallel bitmap-guided filtering delivered 1.5x–40x speedups across the board.
 
-### Where Polars Excels
+### Remaining Gaps
 
-Polars has significant advantages in hash-intensive operations (GroupBy, Join, Unique) where SIMD-accelerated hash tables provide 5–7x throughput gains that are difficult to match without hardware-specific instructions. CSV I/O benefits from Polars' fully native Rust pipeline with zero Python involvement. Vertical concatenation is architecturally O(1) in Polars due to its chunked array design, while Golars must copy data.
-
-### Root Causes of Gaps
-
-| Factor | Impact | Affected Operations |
-|--------|--------|---------------------|
-| **SIMD auto-vectorization** | 2–5x per loop | Hashing, filtering, aggregation |
-| **Multi-threaded execution** | 2–4x on multi-core | GroupBy, large scans |
-| **Chunked arrays** | O(1) vs O(n) | Concat vertical |
-| **Native Rust I/O** | 5–10x | CSV read/write |
-| **GC pressure** | 10–30% overhead | Large allocations |
+Only one benchmark remains above 3x (`ConcatVertical`, due to contiguous vs. chunked array layout). The remaining 2–2.85x gaps (`CSV Read`, `Filter Expr Eval`, `Expr Conditional`, `Sort Float64`, `Lazy Filter+Sort`) are all memory-bandwidth or SIMD-dominated kernels where LLVM auto-vectorization retains a ~2x edge.
 
 ### Reproducing These Benchmarks
 

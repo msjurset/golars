@@ -1,13 +1,13 @@
 package parquet
 
 import (
-	"bytes"
 	"encoding/binary"
 	"fmt"
 	"io"
 	"math"
 	"os"
 	"strings"
+	"sync"
 
 	"github.com/msjurset/golars/internal/array"
 	"github.com/msjurset/golars/internal/dataframe"
@@ -79,38 +79,78 @@ func Write(w io.Writer, df *dataframe.DataFrame, opts ...WriteOption) error {
 		uncompressedSz int32
 	}
 
-	var pages []colPage
+	// Encode each column's data page in parallel.
+	pages := make([]colPage, numCols)
+	errs := make([]error, numCols)
+
+	if numCols > 1 && numRows >= 1024 {
+		var wg sync.WaitGroup
+		for i, col := range columns {
+			wg.Add(1)
+			go func(idx int, c *series.Series) {
+				defer wg.Done()
+				pageData, err := encodeColumnData(c)
+				if err != nil {
+					errs[idx] = err
+					return
+				}
+				uncompressedSize := int32(len(pageData))
+				compressed := options.codec.Compress(pageData)
+				compressedSize := int32(len(compressed))
+				ph := &pageHeader{
+					Type:              PageDataPage,
+					UncompressedSize:  uncompressedSize,
+					CompressedSize:    compressedSize,
+					HasDataPageHeader: true,
+					DataPageNumValues: int32(c.Len()),
+					DataPageEncoding:  EncodingPlain,
+					DataPageDefEnc:    EncodingPlain,
+					DataPageRepEnc:    EncodingPlain,
+				}
+				pages[idx] = colPage{
+					headerBytes:    encodePageHeader(ph),
+					dataBytes:      compressed,
+					uncompressedSz: uncompressedSize,
+				}
+			}(i, col)
+		}
+		wg.Wait()
+		for _, err := range errs {
+			if err != nil {
+				return err
+			}
+		}
+	} else {
+		for i, col := range columns {
+			pageData, err := encodeColumnData(col)
+			if err != nil {
+				return err
+			}
+			uncompressedSize := int32(len(pageData))
+			compressed := options.codec.Compress(pageData)
+			compressedSize := int32(len(compressed))
+			ph := &pageHeader{
+				Type:              PageDataPage,
+				UncompressedSize:  uncompressedSize,
+				CompressedSize:    compressedSize,
+				HasDataPageHeader: true,
+				DataPageNumValues: int32(col.Len()),
+				DataPageEncoding:  EncodingPlain,
+				DataPageDefEnc:    EncodingPlain,
+				DataPageRepEnc:    EncodingPlain,
+			}
+			pages[i] = colPage{
+				headerBytes:    encodePageHeader(ph),
+				dataBytes:      compressed,
+				uncompressedSz: uncompressedSize,
+			}
+		}
+	}
+
 	offset := int64(4) // after the initial magic
-
-	for _, col := range columns {
-		pageData, err := encodeColumnData(col)
-		if err != nil {
-			return err
-		}
-
-		uncompressedSize := int32(len(pageData))
-		compressed := options.codec.Compress(pageData)
-		compressedSize := int32(len(compressed))
-
-		ph := &pageHeader{
-			Type:              PageDataPage,
-			UncompressedSize:  uncompressedSize,
-			CompressedSize:    compressedSize,
-			HasDataPageHeader: true,
-			DataPageNumValues: int32(col.Len()),
-			DataPageEncoding:  EncodingPlain,
-			DataPageDefEnc:    EncodingPlain,
-			DataPageRepEnc:    EncodingPlain,
-		}
-		headerData := encodePageHeader(ph)
-
-		pages = append(pages, colPage{
-			headerBytes:    headerData,
-			dataBytes:      compressed,
-			offset:         offset,
-			uncompressedSz: uncompressedSize,
-		})
-		offset += int64(len(headerData)) + int64(len(compressed))
+	for i := range pages {
+		pages[i].offset = offset
+		offset += int64(len(pages[i].headerBytes)) + int64(len(pages[i].dataBytes))
 	}
 
 	// Write all column data pages.
@@ -230,17 +270,47 @@ func golarsTypeToParquet(dt dtype.DataType) int32 {
 
 // encodeColumnData encodes a column's data page payload (definition levels + values).
 func encodeColumnData(col *series.Series) ([]byte, error) {
-	var buf bytes.Buffer
 	n := col.Len()
+	validity := col.Validity()
+	hasNulls := validity != nil
+	validCount := n
+	if hasNulls {
+		validCount = validity.PopCount()
+	}
+
+	// Determine exact output buffer size for single-allocation encoding.
+	var payloadSize int
+	switch col.DataType() {
+	case dtype.Boolean:
+		payloadSize = validCount
+	case dtype.Int8, dtype.Int16, dtype.Int32, dtype.UInt8, dtype.UInt16, dtype.Float32:
+		payloadSize = validCount * 4
+	case dtype.Int64, dtype.UInt32, dtype.UInt64, dtype.Float64:
+		payloadSize = validCount * 8
+	case dtype.String:
+		if sa, ok := col.Array().(*array.StringArray); ok {
+			payloadSize = validCount*4 + len(sa.Data())
+		}
+	default:
+		return nil, fmt.Errorf("golars: parquet: unsupported data type %v for column %q", col.DataType(), col.Name())
+	}
+
+	buf := make([]byte, n+payloadSize)
 
 	// Write definition levels: 1 byte per value (0=null, 1=present).
-	for i := 0; i < n; i++ {
-		if col.IsNull(i) {
-			buf.WriteByte(0)
-		} else {
-			buf.WriteByte(1)
+	if !hasNulls {
+		for i := 0; i < n; i++ {
+			buf[i] = 1
+		}
+	} else {
+		for i := 0; i < n; i++ {
+			if validity.IsSet(i) {
+				buf[i] = 1
+			}
 		}
 	}
+
+	pos := n
 
 	// Write data values in PLAIN encoding.
 	switch col.DataType() {
@@ -249,77 +319,84 @@ func encodeColumnData(col *series.Series) ([]byte, error) {
 		if ba == nil {
 			return nil, fmt.Errorf("golars: parquet: expected boolean array for column %q", col.Name())
 		}
+		bm := ba.DataBitmap()
 		for i := 0; i < n; i++ {
-			if col.IsValid(i) {
-				if ba.Value(i) {
-					buf.WriteByte(1)
-				} else {
-					buf.WriteByte(0)
+			if !hasNulls || validity.IsSet(i) {
+				if bm.IsSet(i) {
+					buf[pos] = 1
 				}
+				pos++
 			}
 		}
 
 	case dtype.Int32:
 		if ta, ok := col.Array().(*array.TypedArray[int32]); ok {
-			for i := 0; i < n; i++ {
-				if col.IsValid(i) {
-					if err := binary.Write(&buf, binary.LittleEndian, ta.Value(i)); err != nil {
-						return nil, fmt.Errorf("golars: parquet: encoding int32: %w", err)
-					}
+			vals := ta.Values()
+			for i, v := range vals {
+				if !hasNulls || validity.IsSet(i) {
+					binary.LittleEndian.PutUint32(buf[pos:pos+4], uint32(v))
+					pos += 4
 				}
 			}
 		}
 
 	case dtype.Int8:
 		if ta, ok := col.Array().(*array.TypedArray[int8]); ok {
-			for i := 0; i < n; i++ {
-				if col.IsValid(i) {
-					if err := binary.Write(&buf, binary.LittleEndian, int32(ta.Value(i))); err != nil {
-						return nil, fmt.Errorf("golars: parquet: encoding int32: %w", err)
-					}
+			vals := ta.Values()
+			for i, v := range vals {
+				if !hasNulls || validity.IsSet(i) {
+					binary.LittleEndian.PutUint32(buf[pos:pos+4], uint32(int32(v)))
+					pos += 4
 				}
 			}
 		}
 
 	case dtype.Int16:
 		if ta, ok := col.Array().(*array.TypedArray[int16]); ok {
-			for i := 0; i < n; i++ {
-				if col.IsValid(i) {
-					if err := binary.Write(&buf, binary.LittleEndian, int32(ta.Value(i))); err != nil {
-						return nil, fmt.Errorf("golars: parquet: encoding int32: %w", err)
-					}
+			vals := ta.Values()
+			for i, v := range vals {
+				if !hasNulls || validity.IsSet(i) {
+					binary.LittleEndian.PutUint32(buf[pos:pos+4], uint32(int32(v)))
+					pos += 4
 				}
 			}
 		}
 
 	case dtype.UInt8:
 		if ta, ok := col.Array().(*array.TypedArray[uint8]); ok {
-			for i := 0; i < n; i++ {
-				if col.IsValid(i) {
-					if err := binary.Write(&buf, binary.LittleEndian, int32(ta.Value(i))); err != nil {
-						return nil, fmt.Errorf("golars: parquet: encoding int32: %w", err)
-					}
+			vals := ta.Values()
+			for i, v := range vals {
+				if !hasNulls || validity.IsSet(i) {
+					binary.LittleEndian.PutUint32(buf[pos:pos+4], uint32(int32(v)))
+					pos += 4
 				}
 			}
 		}
 
 	case dtype.UInt16:
 		if ta, ok := col.Array().(*array.TypedArray[uint16]); ok {
-			for i := 0; i < n; i++ {
-				if col.IsValid(i) {
-					if err := binary.Write(&buf, binary.LittleEndian, int32(ta.Value(i))); err != nil {
-						return nil, fmt.Errorf("golars: parquet: encoding int32: %w", err)
-					}
+			vals := ta.Values()
+			for i, v := range vals {
+				if !hasNulls || validity.IsSet(i) {
+					binary.LittleEndian.PutUint32(buf[pos:pos+4], uint32(int32(v)))
+					pos += 4
 				}
 			}
 		}
 
 	case dtype.Int64:
 		if ta, ok := col.Array().(*array.TypedArray[int64]); ok {
-			for i := 0; i < n; i++ {
-				if col.IsValid(i) {
-					if err := binary.Write(&buf, binary.LittleEndian, ta.Value(i)); err != nil {
-						return nil, fmt.Errorf("golars: parquet: encoding int64: %w", err)
+			vals := ta.Values()
+			if !hasNulls {
+				for _, v := range vals {
+					binary.LittleEndian.PutUint64(buf[pos:pos+8], uint64(v))
+					pos += 8
+				}
+			} else {
+				for i, v := range vals {
+					if validity.IsSet(i) {
+						binary.LittleEndian.PutUint64(buf[pos:pos+8], uint64(v))
+						pos += 8
 					}
 				}
 			}
@@ -327,63 +404,82 @@ func encodeColumnData(col *series.Series) ([]byte, error) {
 
 	case dtype.UInt32:
 		if ta, ok := col.Array().(*array.TypedArray[uint32]); ok {
-			for i := 0; i < n; i++ {
-				if col.IsValid(i) {
-					if err := binary.Write(&buf, binary.LittleEndian, int64(ta.Value(i))); err != nil {
-						return nil, fmt.Errorf("golars: parquet: encoding int64: %w", err)
-					}
+			vals := ta.Values()
+			for i, v := range vals {
+				if !hasNulls || validity.IsSet(i) {
+					binary.LittleEndian.PutUint64(buf[pos:pos+8], uint64(v))
+					pos += 8
 				}
 			}
 		}
 
 	case dtype.UInt64:
 		if ta, ok := col.Array().(*array.TypedArray[uint64]); ok {
-			for i := 0; i < n; i++ {
-				if col.IsValid(i) {
-					if err := binary.Write(&buf, binary.LittleEndian, int64(ta.Value(i))); err != nil {
-						return nil, fmt.Errorf("golars: parquet: encoding int64: %w", err)
-					}
+			vals := ta.Values()
+			for i, v := range vals {
+				if !hasNulls || validity.IsSet(i) {
+					binary.LittleEndian.PutUint64(buf[pos:pos+8], v)
+					pos += 8
 				}
 			}
 		}
 
 	case dtype.Float32:
 		if ta, ok := col.Array().(*array.TypedArray[float32]); ok {
-			for i := 0; i < n; i++ {
-				if col.IsValid(i) {
-					if err := binary.Write(&buf, binary.LittleEndian, math.Float32bits(ta.Value(i))); err != nil {
-						return nil, fmt.Errorf("golars: parquet: encoding float32: %w", err)
-					}
+			vals := ta.Values()
+			for i, v := range vals {
+				if !hasNulls || validity.IsSet(i) {
+					binary.LittleEndian.PutUint32(buf[pos:pos+4], math.Float32bits(v))
+					pos += 4
 				}
 			}
 		}
 
 	case dtype.Float64:
 		if ta, ok := col.Array().(*array.TypedArray[float64]); ok {
-			for i := 0; i < n; i++ {
-				if col.IsValid(i) {
-					if err := binary.Write(&buf, binary.LittleEndian, math.Float64bits(ta.Value(i))); err != nil {
-						return nil, fmt.Errorf("golars: parquet: encoding float64: %w", err)
+			vals := ta.Values()
+			if !hasNulls {
+				for _, v := range vals {
+					binary.LittleEndian.PutUint64(buf[pos:pos+8], math.Float64bits(v))
+					pos += 8
+				}
+			} else {
+				for i, v := range vals {
+					if validity.IsSet(i) {
+						binary.LittleEndian.PutUint64(buf[pos:pos+8], math.Float64bits(v))
+						pos += 8
 					}
 				}
 			}
 		}
 
 	case dtype.String:
-		for i := 0; i < n; i++ {
-			if col.IsValid(i) {
-				v, _ := col.GetString(i)
-				b := []byte(v)
-				if err := binary.Write(&buf, binary.LittleEndian, int32(len(b))); err != nil {
-					return nil, fmt.Errorf("golars: parquet: encoding string length: %w", err)
+		if sa, ok := col.Array().(*array.StringArray); ok {
+			sData := sa.Data()
+			sOffs := sa.Offsets()
+			if !hasNulls {
+				for i := 0; i < n; i++ {
+					s, e := sOffs[i], sOffs[i+1]
+					ln := int(e - s)
+					binary.LittleEndian.PutUint32(buf[pos:pos+4], uint32(ln))
+					pos += 4
+					copy(buf[pos:pos+ln], sData[s:e])
+					pos += ln
 				}
-				buf.Write(b)
+			} else {
+				for i := 0; i < n; i++ {
+					if validity.IsSet(i) {
+						s, e := sOffs[i], sOffs[i+1]
+						ln := int(e - s)
+						binary.LittleEndian.PutUint32(buf[pos:pos+4], uint32(ln))
+						pos += 4
+						copy(buf[pos:pos+ln], sData[s:e])
+						pos += ln
+					}
+				}
 			}
 		}
-
-	default:
-		return nil, fmt.Errorf("golars: parquet: unsupported data type %v for column %q", col.DataType(), col.Name())
 	}
 
-	return buf.Bytes(), nil
+	return buf[:pos], nil
 }

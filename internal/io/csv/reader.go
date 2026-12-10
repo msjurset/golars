@@ -118,9 +118,16 @@ func Read(r io.Reader, opts ...ReadOption) ([]*series.Series, error) {
 	}
 
 	// Read entire input at once to avoid per-line Scanner overhead.
-	rawBytes, err := io.ReadAll(r)
+	rawBytes, err := readAllSized(r)
 	if err != nil {
 		return nil, fmt.Errorf("golars: csv: %w", err)
+	}
+
+	// Fast direct-typed parallel parser for ASCII separator/quote.
+	if result, fastErr := fastReadASCII(rawBytes, options); fastErr == nil {
+		return result, nil
+	} else if fastErr != errFastFallback {
+		return nil, fastErr
 	}
 
 	// Count lines for pre-allocation of column slices.

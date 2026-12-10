@@ -2,7 +2,9 @@ package array
 
 import (
 	"bytes"
+	"runtime"
 	"sort"
+	"sync"
 )
 
 // ArgSort returns the indices that would sort the array. Null values are
@@ -129,8 +131,143 @@ func ArgSortString(a *StringArray, descending bool) []int {
 
 	// MSD radix sort on raw bytes.
 	buf := make([]int, len(validIndices))
-	msdRadixSortString(validIndices, buf, data, offsets, 0, descending)
+	if len(validIndices) >= 16384 && runtime.GOMAXPROCS(0) > 1 {
+		parallelMSDRadixSortString(validIndices, buf, data, offsets, descending)
+	} else {
+		msdRadixSortString(validIndices, buf, data, offsets, 0, descending)
+	}
 	return indices
+}
+
+// parallelMSDRadixSortString parallelizes the top-level counting pass, scatter,
+// and per-bucket recursion of MSD string radix sort.
+func parallelMSDRadixSortString(indices, buf []int, data []byte, offsets []int32, descending bool) {
+	n := len(indices)
+	nWorkers := runtime.GOMAXPROCS(0)
+	chunkSize := (n + nWorkers - 1) / nWorkers
+
+	counts := make([][257]int, nWorkers)
+	var wg sync.WaitGroup
+	for w := 0; w < nWorkers; w++ {
+		s := w * chunkSize
+		e := s + chunkSize
+		if e > n {
+			e = n
+		}
+		if s >= e {
+			break
+		}
+		wg.Add(1)
+		go func(wid, start, end int) {
+			defer wg.Done()
+			var c [257]int
+			for i := start; i < end; i++ {
+				idx := indices[i]
+				if offsets[idx+1] == offsets[idx] {
+					c[0]++
+				} else {
+					c[int(data[offsets[idx]])+1]++
+				}
+			}
+			counts[wid] = c
+		}(w, s, e)
+	}
+	wg.Wait()
+
+	var totalCount [257]int
+	for w := 0; w < nWorkers; w++ {
+		for b := 0; b < 257; b++ {
+			totalCount[b] += counts[w][b]
+		}
+	}
+
+	var starts [257]int
+	workerPos := make([][257]int, nWorkers)
+	cur := 0
+	if !descending {
+		for b := 0; b < 257; b++ {
+			starts[b] = cur
+			for w := 0; w < nWorkers; w++ {
+				workerPos[w][b] = cur
+				cur += counts[w][b]
+			}
+		}
+	} else {
+		for b := 256; b >= 1; b-- {
+			starts[b] = cur
+			for w := 0; w < nWorkers; w++ {
+				workerPos[w][b] = cur
+				cur += counts[w][b]
+			}
+		}
+		starts[0] = cur
+		for w := 0; w < nWorkers; w++ {
+			workerPos[w][0] = cur
+			cur += counts[w][0]
+		}
+	}
+
+	// Parallel stable scatter into buf.
+	for w := 0; w < nWorkers; w++ {
+		s := w * chunkSize
+		e := s + chunkSize
+		if e > n {
+			e = n
+		}
+		if s >= e {
+			break
+		}
+		wg.Add(1)
+		go func(wid, start, end int) {
+			defer wg.Done()
+			pos := workerPos[wid]
+			for i := start; i < end; i++ {
+				idx := indices[i]
+				var bucket int
+				if offsets[idx+1] == offsets[idx] {
+					bucket = 0
+				} else {
+					bucket = int(data[offsets[idx]]) + 1
+				}
+				buf[pos[bucket]] = idx
+				pos[bucket]++
+			}
+		}(w, s, e)
+	}
+	wg.Wait()
+
+	// Parallel copy back into indices.
+	for w := 0; w < nWorkers; w++ {
+		s := w * chunkSize
+		e := s + chunkSize
+		if e > n {
+			e = n
+		}
+		if s >= e {
+			break
+		}
+		wg.Add(1)
+		go func(start, end int) {
+			defer wg.Done()
+			copy(indices[start:end], buf[start:end])
+		}(s, e)
+	}
+	wg.Wait()
+
+	// Recurse on non-trivial buckets in parallel.
+	for b := 1; b < 257; b++ {
+		c := totalCount[b]
+		if c <= 1 {
+			continue
+		}
+		off := starts[b]
+		wg.Add(1)
+		go func(start, length int) {
+			defer wg.Done()
+			msdRadixSortString(indices[start:start+length], buf[start:start+length], data, offsets, 1, descending)
+		}(off, c)
+	}
+	wg.Wait()
 }
 
 // msdStringInsertionThreshold is the bucket size below which we fall back
@@ -156,79 +293,90 @@ func msdRadixSortString(indices, buf []int, data []byte, offsets []int32, depth 
 		return
 	}
 
-	// 257 buckets: 0 = string ended, 1..256 = byte value + 1.
-	var count [257]int
-	for _, idx := range indices {
-		slen := int(offsets[idx+1] - offsets[idx])
-		if slen <= depth {
-			count[0]++
-		} else {
-			b := data[offsets[idx]+int32(depth)]
-			count[int(b)+1]++
+	// Skip shared prefixes without scattering or copying.
+	for {
+		// 257 buckets: 0 = string ended, 1..256 = byte value + 1.
+		var count [257]int
+		for _, idx := range indices {
+			slen := int(offsets[idx+1] - offsets[idx])
+			if slen <= depth {
+				count[0]++
+			} else {
+				b := data[offsets[idx]+int32(depth)]
+				count[int(b)+1]++
+			}
 		}
-	}
 
-	// Compute prefix sums. For ascending, bucket order is 0,1,..,256.
-	// For descending, we reverse: 256,255,..,0 — but "ended" strings
-	// (bucket 0) should still come first for ascending (empty < any) and
-	// last for descending.
-	var starts [257]int
-	if !descending {
-		total := 0
-		for i := 0; i < 257; i++ {
-			starts[i] = total
-			total += count[i]
+		// If all strings have ended at this depth, they are all identical.
+		if count[0] == n {
+			return
 		}
-	} else {
-		total := 0
-		// Bucket 256 down to 1 first (byte values in reverse), then bucket 0.
-		for i := 256; i >= 1; i-- {
-			starts[i] = total
-			total += count[i]
-		}
-		starts[0] = total
-	}
-
-	// Scatter (stable: iterate indices in order).
-	pos := starts // copy for scatter
-	for _, idx := range indices {
-		slen := int(offsets[idx+1] - offsets[idx])
-		var bucket int
-		if slen <= depth {
-			bucket = 0
-		} else {
-			bucket = int(data[offsets[idx]+int32(depth)]) + 1
-		}
-		buf[pos[bucket]] = idx
-		pos[bucket]++
-	}
-
-	// Copy back.
-	copy(indices, buf[:n])
-
-	// Recurse into each bucket that has >1 element. Bucket 0 (ended strings)
-	// needs no further sorting — all strings there are equal up to this depth
-	// and have the same length.
-	if !descending {
-		offset := count[0] // skip bucket 0
+		// If all strings share the exact same byte at this depth, advance depth without scattering.
+		singleBucket := false
 		for b := 1; b < 257; b++ {
-			c := count[b]
-			if c > 1 {
-				msdRadixSortString(indices[offset:offset+c], buf[offset:offset+c], data, offsets, depth+1, descending)
+			if count[b] == n {
+				singleBucket = true
+				break
 			}
-			offset += c
 		}
-	} else {
-		// For descending, buckets are laid out 256,255,..,1,0.
-		offset := 0
-		for b := 256; b >= 1; b-- {
-			c := count[b]
-			if c > 1 {
-				msdRadixSortString(indices[offset:offset+c], buf[offset:offset+c], data, offsets, depth+1, descending)
+		if singleBucket {
+			depth++
+			continue
+		}
+
+		// Compute prefix sums.
+		var starts [257]int
+		if !descending {
+			total := 0
+			for i := 0; i < 257; i++ {
+				starts[i] = total
+				total += count[i]
 			}
-			offset += c
+		} else {
+			total := 0
+			for i := 256; i >= 1; i-- {
+				starts[i] = total
+				total += count[i]
+			}
+			starts[0] = total
 		}
-		// Bucket 0 at end, no recursion needed.
+
+		// Scatter (stable: iterate indices in order).
+		pos := starts
+		for _, idx := range indices {
+			slen := int(offsets[idx+1] - offsets[idx])
+			var bucket int
+			if slen <= depth {
+				bucket = 0
+			} else {
+				bucket = int(data[offsets[idx]+int32(depth)]) + 1
+			}
+			buf[pos[bucket]] = idx
+			pos[bucket]++
+		}
+
+		copy(indices, buf[:n])
+
+		if !descending {
+			offset := count[0]
+			for b := 1; b < 257; b++ {
+				c := count[b]
+				if c > 1 {
+					msdRadixSortString(indices[offset:offset+c], buf[offset:offset+c], data, offsets, depth+1, descending)
+				}
+				offset += c
+			}
+		} else {
+			offset := 0
+			for b := 256; b >= 1; b-- {
+				c := count[b]
+				if c > 1 {
+					msdRadixSortString(indices[offset:offset+c], buf[offset:offset+c], data, offsets, depth+1, descending)
+				}
+				offset += c
+			}
+		}
+		return
 	}
 }
 
